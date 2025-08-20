@@ -1,0 +1,783 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithCustomToken, onAuthStateChanged, signInAnonymously } from 'firebase/auth';
+import { getFirestore, collection, onSnapshot, addDoc, query, doc, deleteDoc } from 'firebase/firestore';
+import { Bar, Line, Pie } from 'react-chartjs-2';
+import { Chart as ChartJS, CategoryScale, LinearScale, BarElement, Title, Tooltip, Legend, PointElement, LineElement, ArcElement } from 'chart.js';
+import { saveAs } from 'file-saver';
+
+// Registra os componentes necessários para os gráficos
+ChartJS.register(CategoryScale, LinearScale, BarElement, Title, Tooltip, Legend, PointElement, LineElement, ArcElement);
+
+// O código abaixo lida com a inicialização e autenticação do Firebase.
+// As variáveis `__app_id`, `__firebase_config` e `__initial_auth_token`
+// são fornecidas pelo ambiente.
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// Helper para converter data para o formato YYYY-MM-DD
+const formatDate = (date) => date.toISOString().split('T')[0];
+
+const App = () => {
+  const [db, setDb] = useState(null);
+  const [auth, setAuth] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [sales, setSales] = useState([]);
+  const [adCosts, setAdCosts] = useState([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [newSale, setNewSale] = useState({
+    date: formatDate(new Date()),
+    amount: '',
+    package: 'Simples',
+    origin: 'BR',
+    currency: 'Real',
+    clientName: '',
+  });
+  const [newAdCost, setNewAdCost] = useState({
+    date: formatDate(new Date()),
+    amount: '',
+  });
+  const [dateRange, setDateRange] = useState({
+    startDate: '',
+    endDate: '',
+  });
+
+  // Inicializa o Firebase e a autenticação na montagem do componente.
+  useEffect(() => {
+    const initFirebase = async () => {
+      try {
+        const app = initializeApp(firebaseConfig);
+        const firestore = getFirestore(app);
+        const authInstance = getAuth(app);
+
+        setDb(firestore);
+        setAuth(authInstance);
+
+        const unsubscribe = onAuthStateChanged(authInstance, async (user) => {
+          if (user) {
+            setUserId(user.uid);
+            setIsLoading(false);
+          } else {
+            // Se não houver usuário logado, tenta fazer login com o token ou anonimamente.
+            if (initialAuthToken) {
+              await signInWithCustomToken(authInstance, initialAuthToken);
+            } else {
+              await signInAnonymously(authInstance);
+            }
+          }
+        });
+
+        // Limpa o listener ao desmontar o componente.
+        return () => unsubscribe();
+      } catch (error) {
+        console.error("Erro ao inicializar Firebase:", error);
+        setIsLoading(false);
+      }
+    };
+
+    initFirebase();
+  }, [initialAuthToken]);
+
+  // Sincroniza os dados do Firestore com o estado local.
+  useEffect(() => {
+    if (!db || !userId) return;
+
+    try {
+      const salesQuery = query(collection(db, `artifacts/${appId}/users/${userId}/sales`));
+      const adsQuery = query(collection(db, `artifacts/${appId}/users/${userId}/adCosts`));
+
+      const unsubscribeSales = onSnapshot(salesQuery, (snapshot) => {
+        const salesData = snapshot.docs.map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          amount: parseFloat(doc.data().amount),
+        }));
+        setSales(salesData);
+      });
+
+      const unsubscribeAds = onSnapshot(adsQuery, (snapshot) => {
+        const adsData = snapshot.docs.map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          amount: parseFloat(doc.data().amount), // Converte para número
+        }));
+        setAdCosts(adsData);
+      });
+
+      // Limpa os listeners ao desmontar o componente.
+      return () => {
+        unsubscribeSales();
+        unsubscribeAds();
+      };
+    } catch (error) {
+      console.error("Erro ao carregar dados do Firestore:", error);
+    }
+  }, [db, userId]);
+
+  // Funções para adicionar dados ao Firestore
+  const handleAddSale = async (e) => {
+    e.preventDefault();
+    if (!db || !userId) return;
+
+    // Converte de Dólar para Real para manter a consistência nos cálculos
+    const saleAmount = parseFloat(newSale.amount) || 0;
+    
+    const convertedAmount = newSale.currency === 'Dolar' ? saleAmount * 5.0 : saleAmount;
+
+    const dataToSave = {
+      ...newSale,
+      amount: convertedAmount,
+      timestamp: new Date().toISOString(),
+    };
+
+    try {
+      await addDoc(collection(db, `artifacts/${appId}/users/${userId}/sales`), dataToSave);
+      setNewSale({
+        date: formatDate(new Date()),
+        amount: '',
+        package: 'Simples',
+        origin: 'BR',
+        currency: 'Real',
+        clientName: '',
+      });
+    } catch (error) {
+      console.error("Erro ao adicionar venda:", error);
+    }
+  };
+
+  const handleAddAdCost = async (e) => {
+    e.preventDefault();
+    if (!db || !userId) return;
+    try {
+      await addDoc(collection(db, `artifacts/${appId}/users/${userId}/adCosts`), {
+        ...newAdCost,
+        amount: parseFloat(newAdCost.amount),
+        timestamp: new Date().toISOString(),
+      });
+      setNewAdCost({ date: formatDate(new Date()), amount: '' });
+    } catch (error) {
+      console.error("Erro ao adicionar custo de Ads:", error);
+    }
+  };
+  
+  // Função para deletar uma venda do Firestore
+  const handleDeleteSale = async (id) => {
+    if (!db || !userId) return;
+    try {
+      await deleteDoc(doc(db, `artifacts/${appId}/users/${userId}/sales`, id));
+    } catch (error) {
+      console.error("Erro ao deletar venda:", error);
+    }
+  };
+
+  // Função para deletar um custo de ads do Firestore
+  const handleDeleteAdCost = async (id) => {
+    if (!db || !userId) return;
+    try {
+      await deleteDoc(doc(db, `artifacts/${appId}/users/${userId}/adCosts`, id));
+    } catch (error) {
+      console.error("Erro ao deletar custo de ads:", error);
+    }
+  };
+
+  // Funções de filtro e dados para os gráficos
+  const filteredSales = useMemo(() => {
+    if (!dateRange.startDate && !dateRange.endDate) return sales;
+    return sales.filter(s => {
+      const saleDate = new Date(s.date);
+      const start = dateRange.startDate ? new Date(dateRange.startDate) : null;
+      const end = dateRange.endDate ? new Date(dateRange.endDate) : null;
+      return (!start || saleDate >= start) && (!end || saleDate <= end);
+    });
+  }, [sales, dateRange]);
+
+  const filteredAdCosts = useMemo(() => {
+    if (!dateRange.startDate && !dateRange.endDate) return adCosts;
+    return adCosts.filter(a => {
+      const adDate = new Date(a.date);
+      const start = dateRange.startDate ? new Date(dateRange.startDate) : null;
+      const end = dateRange.endDate ? new Date(dateRange.endDate) : null;
+      return (!start || adDate >= start) && (!end || adDate <= end);
+    });
+  }, [adCosts, dateRange]);
+
+  const filteredTotals = useMemo(() => {
+    const revenue = filteredSales.reduce((sum, s) => sum + s.amount, 0);
+    const adCost = filteredAdCosts.reduce((sum, a) => sum + a.amount, 0);
+    const profit = revenue - adCost;
+    const roi = adCost > 0 ? (revenue / adCost).toFixed(2) : 'N/A'; // Calcula o ROI
+    return { revenue, adCost, profit, roi };
+  }, [filteredSales, filteredAdCosts]);
+
+  const monthlyTotals = useMemo(() => {
+    const currentMonth = new Date().getMonth();
+    const currentYear = new Date().getFullYear();
+
+    const monthlySales = sales.filter(s => {
+      const saleDate = new Date(s.date);
+      return saleDate.getMonth() === currentMonth && saleDate.getFullYear() === currentYear;
+    });
+
+    const monthlyAds = adCosts.filter(a => {
+      const adDate = new Date(a.date);
+      return adDate.getMonth() === currentMonth && adDate.getFullYear() === currentYear;
+    });
+
+    const monthlyRevenue = monthlySales.reduce((sum, s) => sum + s.amount, 0);
+    const monthlyAdsCost = monthlyAds.reduce((sum, a) => sum + a.amount, 0);
+    const monthlyProfit = monthlyRevenue - monthlyAdsCost;
+
+    return { monthlyRevenue, monthlyAdsCost, monthlyProfit };
+  }, [sales, adCosts]);
+
+  // Dados para o gráfico de linha (Faturamento vs. Custo com Ads)
+  const lineChartData = useMemo(() => {
+    const allDates = [...new Set([...filteredSales.map(s => s.date), ...filteredAdCosts.map(a => a.date)])].sort();
+    const dailyRevenueMap = allDates.reduce((acc, date) => ({ ...acc, [date]: 0 }), {});
+    const dailyAdCostMap = allDates.reduce((acc, date) => ({ ...acc, [date]: 0 }), {});
+
+    filteredSales.forEach(s => {
+      dailyRevenueMap[s.date] += s.amount;
+    });
+
+    filteredAdCosts.forEach(a => {
+      dailyAdCostMap[a.date] += a.amount;
+    });
+
+    return {
+      labels: allDates,
+      datasets: [
+        {
+          label: 'Faturamento',
+          data: allDates.map(date => dailyRevenueMap[date]),
+          borderColor: 'rgb(75, 192, 192)',
+          backgroundColor: 'rgba(75, 192, 192, 0.5)',
+          tension: 0.1,
+        },
+        {
+          label: 'Custo com Ads',
+          data: allDates.map(date => dailyAdCostMap[date]),
+          borderColor: 'rgb(255, 99, 132)',
+          backgroundColor: 'rgba(255, 99, 132, 0.5)',
+          tension: 0.1,
+        },
+      ],
+    };
+  }, [filteredSales, filteredAdCosts]);
+
+  // Dados para o gráfico de barras (Faturamento por Pacote)
+  const barChartData = useMemo(() => {
+    const packageRevenues = {};
+    filteredSales.forEach(s => {
+      packageRevenues[s.package] = (packageRevenues[s.package] || 0) + s.amount;
+    });
+    const labels = Object.keys(packageRevenues);
+    const data = labels.map(label => packageRevenues[label]);
+
+    return {
+      labels,
+      datasets: [{
+        label: 'Faturamento por Pacote (R$)',
+        data,
+        backgroundColor: [
+          'rgba(255, 206, 86, 0.6)', // Simples (Amarelo)
+          'rgba(210, 105, 30, 0.6)', // Bronze (Marrom)
+          'rgba(192, 192, 192, 0.6)', // Prata (Cinza)
+          'rgba(255, 215, 0, 0.6)', // Ouro (Dourado)
+          'rgba(147, 112, 219, 0.6)', // VIP (Roxo)
+          'rgba(255, 99, 132, 0.6)', // Upsell (Rosa)
+        ],
+        borderColor: [
+          'rgba(255, 206, 86, 1)',
+          'rgba(210, 105, 30, 1)',
+          'rgba(192, 192, 192, 1)',
+          'rgba(255, 215, 0, 1)',
+          'rgba(147, 112, 219, 1)',
+          'rgba(255, 99, 132, 1)',
+        ],
+        borderWidth: 1,
+      }],
+    };
+  }, [filteredSales]);
+
+  // Dados para o gráfico de pizza (Leads por Origem)
+  const pieChartData = useMemo(() => {
+    const originCounts = filteredSales.reduce((acc, sale) => {
+      acc[sale.origin] = (acc[sale.origin] || 0) + 1;
+      return acc;
+    }, {});
+
+    const labels = Object.keys(originCounts);
+    const data = labels.map(label => originCounts[label]);
+
+    return {
+      labels: labels,
+      datasets: [{
+        data: data,
+        backgroundColor: [
+          'rgba(54, 162, 235, 0.6)', // BR (Azul)
+          'rgba(255, 159, 64, 0.6)', // USA (Laranja)
+        ],
+        borderColor: [
+          'rgba(54, 162, 235, 1)',
+          'rgba(255, 159, 64, 1)',
+        ],
+        borderWidth: 1,
+      }],
+    };
+  }, [filteredSales]);
+
+  // Função para exportar a lista de clientes para CSV
+  const exportClientsToCsv = () => {
+    const clients = filteredSales.map(s => ({
+      'Nome do Cliente': s.clientName,
+      'Pacote': s.package,
+      'Origem': s.origin,
+      'Moeda': s.currency,
+      'Valor (R$)': s.amount.toFixed(2),
+      'Data da Compra': s.date,
+    }));
+
+    if (clients.length === 0) {
+      alert("Nenhum cliente para exportar.");
+      return;
+    }
+
+    const header = Object.keys(clients[0]).join(';');
+    const rows = clients.map(client => Object.values(client).join(';'));
+    const csvContent = [header, ...rows].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    saveAs(blob, 'clientes.csv');
+  };
+
+  // Função para exportar resumo do período selecionado para CSV
+  const exportFilteredSummaryToCsv = () => {
+    if (filteredSales.length === 0 && filteredAdCosts.length === 0) {
+      alert("Nenhum dado para exportar no período selecionado.");
+      return;
+    }
+  
+    // Agrupa dados diários
+    const dailyDataMap = {};
+    const allDates = new Set();
+  
+    filteredSales.forEach(sale => {
+      const date = sale.date;
+      allDates.add(date);
+      if (!dailyDataMap[date]) dailyDataMap[date] = { revenue: 0, adCost: 0 };
+      dailyDataMap[date].revenue += sale.amount;
+    });
+  
+    filteredAdCosts.forEach(adCost => {
+      const date = adCost.date;
+      allDates.add(date);
+      if (!dailyDataMap[date]) dailyDataMap[date] = { revenue: 0, adCost: 0 };
+      dailyDataMap[date].adCost += adCost.amount;
+    });
+  
+    const sortedDates = [...allDates].sort();
+    const dailySummaryRows = sortedDates.map(date => {
+      const data = dailyDataMap[date];
+      return `${date};${data.revenue.toFixed(2)};${data.adCost.toFixed(2)}`;
+    });
+  
+    // Agrupa dados mensais
+    const monthlyDataMap = {};
+    const allMonths = new Set();
+  
+    filteredSales.forEach(sale => {
+      const date = new Date(sale.date);
+      const monthYear = `${date.getFullYear()}-${(date.getMonth() + 1).toString().padStart(2, '0')}`;
+      allMonths.add(monthYear);
+      if (!monthlyDataMap[monthYear]) monthlyDataMap[monthYear] = { revenue: 0, adCost: 0 };
+      monthlyDataMap[monthYear].revenue += sale.amount;
+    });
+  
+    filteredAdCosts.forEach(adCost => {
+      const date = new Date(adCost.date);
+      const monthYear = `${date.getFullYear()}-${(date.getMonth() + 1).toString().padStart(2, '0')}`;
+      allMonths.add(monthYear);
+      if (!monthlyDataMap[monthYear]) monthlyDataMap[monthYear] = { revenue: 0, adCost: 0 };
+      monthlyDataMap[monthYear].adCost += adCost.amount;
+    });
+  
+    const sortedMonths = [...allMonths].sort();
+    const monthlySummaryRows = sortedMonths.map(monthYear => {
+      const data = monthlyDataMap[monthYear];
+      return `${monthYear};${data.revenue.toFixed(2)};${data.adCost.toFixed(2)}`;
+    });
+  
+    // Combina os dados em um único CSV
+    const csvContent = 
+      `Resumo Diário\n` +
+      `Data;Faturamento (R$);Custo Ads (R$)\n` +
+      dailySummaryRows.join('\n') +
+      `\n\nResumo Mensal\n` +
+      `Mês;Faturamento (R$);Custo Ads (R$)\n` +
+      monthlySummaryRows.join('\n');
+  
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    saveAs(blob, 'resumo_periodo.csv');
+  };
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-gray-900 text-gray-200">
+        <div className="text-xl font-semibold">Carregando painel...</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="bg-gray-900 text-gray-200 min-h-screen p-4 md:p-8 font-sans">
+      <style>{`
+        body {
+          font-family: 'Inter', sans-serif;
+        }
+      `}</style>
+      <div className="container mx-auto max-w-7xl">
+        <header className="mb-8">
+          <h1 className="text-4xl font-extrabold text-center text-indigo-400 mb-2">Seu Dashboard Financeiro</h1>
+          <p className="text-center text-gray-400 mb-4">
+            Gerencie suas vendas, custos e clientes de forma simples e visual.
+          </p>
+          <div className="text-center text-xs text-gray-500">
+            ID do Usuário: <span className="font-mono">{userId}</span>
+          </div>
+        </header>
+
+        <main>
+          {/* Filtros de data */}
+          <div className="bg-gray-800 rounded-xl shadow-lg p-6 mb-8 flex flex-col sm:flex-row items-center justify-center gap-4">
+            <h3 className="text-lg font-bold text-gray-300">Filtrar por Data:</h3>
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <label htmlFor="start-date" className="text-sm">De:</label>
+              <input
+                id="start-date"
+                type="date"
+                value={dateRange.startDate}
+                onChange={(e) => setDateRange({ ...dateRange, startDate: e.target.value })}
+                className="w-full px-3 py-2 border border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500 bg-gray-700 text-gray-100"
+              />
+            </div>
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <label htmlFor="end-date" className="text-sm">Até:</label>
+              <input
+                id="end-date"
+                type="date"
+                value={dateRange.endDate}
+                onChange={(e) => setDateRange({ ...dateRange, endDate: e.target.value })}
+                className="w-full px-3 py-2 border border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500 bg-gray-700 text-gray-100"
+              />
+            </div>
+          </div>
+          
+          {/* Métricas do Período */}
+          <div className="mb-8">
+            <h2 className="text-2xl font-bold text-indigo-400 mb-4">Métricas do Período</h2>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+              <div className="bg-gray-800 rounded-xl shadow-lg p-6 flex flex-col items-center justify-center transform hover:scale-105 transition-transform duration-300">
+                <h3 className="text-xl font-bold text-gray-300">Faturamento</h3>
+                <p className="text-3xl font-extrabold text-indigo-400 mt-2">
+                  R$ {filteredTotals.revenue.toFixed(2)}
+                </p>
+              </div>
+              <div className="bg-gray-800 rounded-xl shadow-lg p-6 flex flex-col items-center justify-center transform hover:scale-105 transition-transform duration-300">
+                <h3 className="text-xl font-bold text-gray-300">Custo Ads</h3>
+                <p className="text-3xl font-extrabold text-red-400 mt-2">
+                  R$ {filteredTotals.adCost.toFixed(2)}
+                </p>
+              </div>
+              <div className="bg-gray-800 rounded-xl shadow-lg p-6 flex flex-col items-center justify-center transform hover:scale-105 transition-transform duration-300">
+                <h3 className="text-xl font-bold text-gray-300">Lucro</h3>
+                <p className="text-3xl font-extrabold text-green-400 mt-2">
+                  R$ {filteredTotals.profit.toFixed(2)}
+                </p>
+              </div>
+              <div className="bg-gray-800 rounded-xl shadow-lg p-6 flex flex-col items-center justify-center transform hover:scale-105 transition-transform duration-300">
+                <h3 className="text-xl font-bold text-gray-300">ROI</h3>
+                <p className="text-3xl font-extrabold text-gray-400 mt-2">
+                  {filteredTotals.roi}x
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Métricas Mensais */}
+          <div className="mb-8">
+            <h2 className="text-2xl font-bold text-indigo-400 mb-4">Métricas Mensais</h2>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              <div className="bg-gray-800 rounded-xl shadow-lg p-6 flex flex-col items-center justify-center transform hover:scale-105 transition-transform duration-300">
+                <h3 className="text-xl font-bold text-gray-300">Faturamento Mensal</h3>
+                <p className="text-3xl font-extrabold text-indigo-400 mt-2">
+                  R$ {monthlyTotals.monthlyRevenue.toFixed(2)}
+                </p>
+              </div>
+              <div className="bg-gray-800 rounded-xl shadow-lg p-6 flex flex-col items-center justify-center transform hover:scale-105 transition-transform duration-300">
+                <h3 className="text-xl font-bold text-gray-300">Custo Ads Mensal</h3>
+                <p className="text-3xl font-extrabold text-red-400 mt-2">
+                  R$ {monthlyTotals.monthlyAdsCost.toFixed(2)}
+                </p>
+              </div>
+              <div className="bg-gray-800 rounded-xl shadow-lg p-6 flex flex-col items-center justify-center transform hover:scale-105 transition-transform duration-300">
+                <h3 className="text-xl font-bold text-gray-300">Lucro Mensal</h3>
+                <p className="text-3xl font-extrabold text-green-400 mt-2">
+                  R$ {monthlyTotals.monthlyProfit.toFixed(2)}
+                </p>
+              </div>
+            </div>
+          </div>
+
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+            {/* Formulário de Nova Venda */}
+            <div className="bg-gray-800 rounded-xl shadow-lg p-6">
+              <h2 className="text-2xl font-bold text-indigo-400 mb-4">Adicionar Nova Venda</h2>
+              <form onSubmit={handleAddSale} className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-gray-300 mb-1">Nome do Cliente</label>
+                  <input
+                    type="text"
+                    value={newSale.clientName}
+                    onChange={(e) => setNewSale({ ...newSale, clientName: e.target.value })}
+                    required
+                    className="w-full px-4 py-2 border border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500 bg-gray-700 text-gray-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-300 mb-1">Valor</label>
+                  <div className="flex items-center rounded-lg border border-gray-600 focus-within:ring-2 focus-within:ring-sky-500 bg-gray-700">
+                    <span className="px-3 text-gray-400">{newSale.currency === 'Real' ? 'R$' : '$'}</span>
+                    <input
+                      type="number"
+                      value={newSale.amount}
+                      onChange={(e) => setNewSale({ ...newSale, amount: e.target.value })}
+                      required
+                      step="0.01"
+                      className="flex-1 w-full px-4 py-2 bg-transparent rounded-lg focus:outline-none text-gray-100"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-300 mb-1">Moeda</label>
+                  <select
+                    value={newSale.currency}
+                    onChange={(e) => setNewSale({ ...newSale, currency: e.target.value })}
+                    className="w-full px-4 py-2 border border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500 bg-gray-700 text-gray-100"
+                  >
+                    <option value="Real">Real (R$)</option>
+                    <option value="Dolar">Dólar ($)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-300 mb-1">Pacote</label>
+                  <select
+                    value={newSale.package}
+                    onChange={(e) => setNewSale({ ...newSale, package: e.target.value })}
+                    className="w-full px-4 py-2 border border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500 bg-gray-700 text-gray-100"
+                  >
+                    <option value="Simples">Simples</option>
+                    <option value="Bronze">Bronze</option>
+                    <option value="Prata">Prata</option>
+                    <option value="Ouro">Ouro</option>
+                    <option value="VIP">VIP</option>
+                    <option value="Upsell">Upsell</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-300 mb-1">Origem</label>
+                  <select
+                    value={newSale.origin}
+                    onChange={(e) => setNewSale({ ...newSale, origin: e.target.value })}
+                    className="w-full px-4 py-2 border border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500 bg-gray-700 text-gray-100"
+                  >
+                    <option value="BR">Brasil</option>
+                    <option value="USA">EUA</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-300 mb-1">Data</label>
+                  <input
+                    type="date"
+                    value={newSale.date}
+                    onChange={(e) => setNewSale({ ...newSale, date: e.target.value })}
+                    required
+                    className="w-full px-4 py-2 border border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500 bg-gray-700 text-gray-100"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="w-full bg-indigo-600 text-white font-bold py-3 px-4 rounded-lg shadow-md hover:bg-indigo-700 transition-colors duration-300"
+                >
+                  Salvar Venda
+                </button>
+              </form>
+            </div>
+
+            {/* Formulário de Novo Custo com Ads */}
+            <div className="bg-gray-800 rounded-xl shadow-lg p-6">
+              <h2 className="text-2xl font-bold text-red-400 mb-4">Adicionar Custo com Ads</h2>
+              <form onSubmit={handleAddAdCost} className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-gray-300 mb-1">Valor (R$)</label>
+                  <input
+                    type="number"
+                    value={newAdCost.amount}
+                    onChange={(e) => setNewAdCost({ ...newAdCost, amount: e.target.value })}
+                    required
+                    step="0.01"
+                    className="w-full px-4 py-2 border border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-500 bg-gray-700 text-gray-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-300 mb-1">Data</label>
+                  <input
+                    type="date"
+                    value={newAdCost.date}
+                    onChange={(e) => setNewAdCost({ ...newAdCost, date: e.target.value })}
+                    required
+                    className="w-full px-4 py-2 border border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-500 bg-gray-700 text-gray-100"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="w-full bg-red-600 text-white font-bold py-3 px-4 rounded-lg shadow-md hover:bg-red-700 transition-colors duration-300"
+                >
+                  Salvar Custo
+                </button>
+              </form>
+            </div>
+          </div>
+
+          {/* Seção de Gráficos */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+            <div className="bg-gray-800 rounded-xl shadow-lg p-6">
+              <h2 className="text-2xl font-bold text-indigo-400 mb-4">Faturamento vs. Custo com Ads</h2>
+              <Line data={lineChartData} />
+            </div>
+            <div className="bg-gray-800 rounded-xl shadow-lg p-6">
+              <h2 className="text-2xl font-bold text-indigo-400 mb-4">Faturamento por Pacote</h2>
+              <Bar data={barChartData} />
+            </div>
+            <div className="bg-gray-800 rounded-xl shadow-lg p-6">
+              <h2 className="text-2xl font-bold text-indigo-400 mb-4">Leads por Origem</h2>
+              <Pie data={pieChartData} />
+            </div>
+          </div>
+
+          {/* Seção de Dados e Exportação */}
+          <div className="bg-gray-800 rounded-xl shadow-lg p-6 mb-8">
+            <div className="flex justify-between items-center mb-4 flex-wrap gap-2">
+              <h2 className="text-2xl font-bold text-indigo-400">Dados</h2>
+              <div className="flex gap-2 flex-wrap">
+                <button
+                  onClick={exportClientsToCsv}
+                  className="bg-green-600 text-white font-bold py-2 px-4 rounded-lg shadow-md hover:bg-green-700 transition-colors duration-300"
+                >
+                  Exportar Clientes (CSV)
+                </button>
+                <button
+                  onClick={exportFilteredSummaryToCsv}
+                  className="bg-gray-600 text-white font-bold py-2 px-4 rounded-lg shadow-md hover:bg-gray-700 transition-colors duration-300"
+                >
+                  Exportar Resumo do Período (CSV)
+                </button>
+              </div>
+            </div>
+
+            {/* Tabela de Vendas */}
+            <div className="mb-8">
+              <h3 className="text-xl font-bold text-gray-300 mb-2">Histórico de Vendas</h3>
+              <div className="overflow-x-auto">
+                <table className="min-w-full divide-y divide-gray-600">
+                  <thead className="bg-gray-700">
+                    <tr>
+                      <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                        Nome
+                      </th>
+                      <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                        Pacote
+                      </th>
+                      <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                        Origem
+                      </th>
+                      <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                        Valor
+                      </th>
+                      <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                        Data
+                      </th>
+                      <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                        Ações
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="bg-gray-800 divide-y divide-gray-600">
+                    {filteredSales.map((s, index) => (
+                      <tr key={s.id || index} className="hover:bg-gray-700">
+                        <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-200">{s.clientName}</td>
+                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-300">{s.package}</td>
+                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-300">{s.origin}</td>
+                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-300">R$ {s.amount.toFixed(2)}</td>
+                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-300">{s.date}</td>
+                        <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+                          <button
+                            onClick={() => handleDeleteSale(s.id)}
+                            className="text-red-400 hover:text-red-600 transition-colors duration-200"
+                          >
+                            Excluir
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Tabela de Custos com Ads */}
+            <div>
+              <h3 className="text-xl font-bold text-red-400 mb-2">Histórico de Custos com Ads</h3>
+              <div className="overflow-x-auto">
+                <table className="min-w-full divide-y divide-gray-600">
+                  <thead className="bg-gray-700">
+                    <tr>
+                      <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                        Valor (R$)
+                      </th>
+                      <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                        Data
+                      </th>
+                      <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                        Ações
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="bg-gray-800 divide-y divide-gray-600">
+                    {filteredAdCosts.map((a, index) => (
+                      <tr key={a.id || index} className="hover:bg-gray-700">
+                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-300">R$ {a.amount.toFixed(2)}</td>
+                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-300">{a.date}</td>
+                        <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+                          <button
+                            onClick={() => handleDeleteAdCost(a.id)}
+                            className="text-red-400 hover:text-red-600 transition-colors duration-200"
+                          >
+                            Excluir
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+};
+
+export default App;
